@@ -1088,7 +1088,16 @@ def get_route():
     except Exception as e:
         return jsonify({"error": f"Request processing failed: {str(e)}"}), 500
     
+# for map markers, obstacles reported in the last 24 hours
+@app.route('/api/obstacles')
+def api_obstacles():
+    """Obstacles reported in the last 24 h, for map markers."""
+    conn = sqlite3.connect('database.db')
+    rows = conn.execute("SELECT lat, lng, description FROM obstacles WHERE reported_at > ?", (int(time.time()) - 86400,)).fetchall()
+    conn.close()
+    return jsonify([{"lat": r[0], "lng": r[1], "description": r[2]} for r in rows])
 
+#for ML risk snapshot (UI badge + demo)
 @app.route('/api/risk')
 def api_risk():
     """Current ML obstacle-risk snapshot (UI badge + demo)."""

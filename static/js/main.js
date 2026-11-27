@@ -27,6 +27,52 @@ let visibleRoutes = new Set(['fastest', 'comfortable', 'accessible']);
 let activeRouteType = 'fastest';
 let latestRouteStats = [];
 
+// ── Distinct markers: A = start, B = end, diamond with warning sign = reported obstacle ──
+const pinStyle = 'display:flex;align-items:center;justify-content:center;color:#fff;font:700 14px/1 sans-serif;border:3px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.45);';
+const START_ICON = L.divIcon({
+    className: '', iconSize: [30, 30], iconAnchor: [15, 15], popupAnchor: [0, -15],
+    html: `<div style="${pinStyle}width:30px;height:30px;border-radius:50%;background:#16a34a">A</div>`
+});
+const END_ICON = L.divIcon({
+    className: '', iconSize: [30, 30], iconAnchor: [15, 15], popupAnchor: [0, -15],
+    html: `<div style="${pinStyle}width:30px;height:30px;border-radius:50%;background:#dc2626">B</div>`
+});
+const OBSTACLE_ICON = L.divIcon({
+    className: '', iconSize: [28, 28], iconAnchor: [14, 14], popupAnchor: [0, -14],
+    html: `<div style="${pinStyle}width:28px;height:28px;border-radius:6px;background:#f59e0b;transform:rotate(45deg)"><span style="transform:rotate(-45deg)">⚠</span></div>`
+});
+
+const obstacleLayer = L.layerGroup().addTo(map);
+function addObstacleMarker(lat, lng, description) {
+    const text = description ? ': ' + String(description).replace(/[<>&]/g, '') : '';
+    L.marker([lat, lng], { icon: OBSTACLE_ICON, zIndexOffset: -100 }).addTo(obstacleLayer)
+        .bindPopup('⚠ Reported obstacle' + text);
+}
+async function loadObstacles() {
+    try {
+        const res = await fetch('/api/obstacles');
+        if (!res.ok) return;
+        obstacleLayer.clearLayers();
+        (await res.json()).forEach(o => addObstacleMarker(o.lat, o.lng, o.description));
+    } catch (e) { console.warn('Could not load obstacles', e); }
+}
+
+function riskPill(r) {
+    const c = { Low: '#16a34a', Moderate: '#d97706', High: '#dc2626' }[r.level] || '#64748b';
+    const pct = Math.round((r.avg_probability || 0) * 100);
+    return `<div style="margin-top:6px"><span style="display:inline-block;padding:2px 8px;border-radius:999px;background:${c};color:#fff;font-size:11px;font-weight:700">🎲 Obstacle risk: ${r.level} · ${pct}%</span></div>`;
+}
+
+const mapLegend = L.control({ position: 'bottomleft' });
+mapLegend.onAdd = () => {
+    const d = L.DomUtil.create('div');
+    d.style.cssText = 'background:rgba(15,23,42,.88);color:#e5e7eb;padding:8px 10px;border-radius:8px;font:12px/1.6 sans-serif';
+    d.innerHTML = '<b style="color:#22c55e">A</b> Start &nbsp; <b style="color:#ef4444">B</b> End &nbsp; <b style="color:#f59e0b">⚠</b> Reported obstacle';
+    return d;
+};
+mapLegend.addTo(map);
+loadObstacles();
+
 // ── Info control ──────────────────────────────────────────────
 const info = L.control({ position: 'bottomleft' });
 info.onAdd = function () {
@@ -54,7 +100,7 @@ function updateHint() {
 // ── Markers ───────────────────────────────────────────────────
 function setStartPoint(latlng, label = 'Start') {
     if (startMarker) markerLayer.removeLayer(startMarker);
-    startMarker = L.marker([latlng.lat, latlng.lng], { draggable: true })
+    startMarker = L.marker([latlng.lat, latlng.lng], { draggable: true, icon: START_ICON })
         .addTo(markerLayer).bindPopup(label);
     startMarker.on('dragend', () => {
         const p = startMarker.getLatLng();
@@ -68,7 +114,7 @@ function setStartPoint(latlng, label = 'Start') {
 
 function setEndPoint(latlng, label = 'End') {
     if (endMarker) markerLayer.removeLayer(endMarker);
-    endMarker = L.marker([latlng.lat, latlng.lng], { draggable: true })
+    endMarker = L.marker([latlng.lat, latlng.lng], { draggable: true, icon: END_ICON })
         .addTo(markerLayer).bindPopup(label);
     endMarker.on('dragend', () => {
         const p = endMarker.getLatLng();
@@ -245,6 +291,9 @@ comfortSlider?.addEventListener('input', () => { if (comfortValue) comfortValue.
 
 // ── Button wiring ─────────────────────────────────────────────
 document.getElementById('calculate-routes')?.addEventListener('click', calculateAllRoutes);
+document.getElementById('clear-routes-btn')?.addEventListener('click', clearRoutesOnly);
+document.getElementById('new-trip-btn')?.addEventListener('click', newTrip);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') clearRoutesOnly(); });
 document.getElementById('save-profile')?.addEventListener('click', saveCurrentProfile);
 document.getElementById('show-fastest')?.addEventListener('click', () => toggleRouteVisibility('fastest'));
 document.getElementById('show-comfortable')?.addEventListener('click', () => toggleRouteVisibility('comfortable'));
@@ -292,7 +341,7 @@ map.on('contextmenu', async function (e) {
         const result = await response.json();
         if (result.success) {
             alert('Obstacle reported successfully.');
-            L.marker(e.latlng).addTo(map).bindPopup(description);
+            addObstacleMarker(e.latlng.lat, e.latlng.lng, description);
         } else {
             alert(result.error || 'Failed to report obstacle.');
         }
@@ -319,6 +368,22 @@ function clearAllRoutes() {
     visibleRoutes = new Set(['fastest', 'comfortable', 'accessible']);
     const rcp = document.getElementById('route-details-panel');
     if (rcp) rcp.style.display = 'none';
+}
+
+function clearRoutesOnly() {
+    clearAllRoutes();
+    latestRouteStats = [];
+    const stats = document.getElementById('route-stats'); if (stats) stats.innerHTML = '';
+    const seg = document.getElementById('segment-list'); if (seg) seg.innerHTML = '';
+    info.update('Routes cleared. A and B kept: change profile and calculate again.');
+}
+
+function newTrip() {
+    clearRoutesOnly();
+    document.getElementById('clear-start')?.click();
+    document.getElementById('clear-end')?.click();
+    map.setView([19.2575, 72.9810], 13);
+    info.update('New trip. Click the map or search to set start (A).');
 }
 
 async function calculateAllRoutes() {
@@ -416,7 +481,7 @@ function displayRouteComparison(routeStats) {
           <div>⏱ ${formatMinutes(s.estimated_time)}</div>
           <div>📈 Avg slope ${s.avg_slope.toFixed(1)}%</div>
           <div>⭐ Accessibility ${s.accessibility_score}/100</div>
-          ${route.risk ? `<div>🎲 Obstacle risk ${route.risk.level} (${Math.round(route.risk.avg_probability * 100)}%)</div>` : ''}
+          ${route.risk ? riskPill(route.risk) : '<div style="opacity:.6;margin-top:6px">🎲 Risk: no data</div>'}
         </button>`;
     }).join('')}
     </div>`;

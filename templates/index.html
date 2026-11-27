@@ -94,6 +94,11 @@
           Calculate Routes
         </button>
 
+        <div style="display:flex;gap:8px;margin-top:8px">
+          <button id="clear-routes-btn" class="btn btn-ghost btn-sm" style="flex:1" title="Remove routes, keep A and B (Esc)">✕ Clear routes</button>
+          <button id="new-trip-btn" class="btn btn-ghost btn-sm" style="flex:1" title="Remove routes, A and B">↺ New trip</button>
+        </div>
+
         <div class="route-toggle-group">
           <button class="route-btn active" id="show-fastest" data-route="fastest">
             <span class="route-dot" style="background:#ef4444"></span>Fastest
@@ -190,6 +195,6 @@
   </div>
 
   <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
-  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/main.js', v=4) }}"></script>
 </body>
 </html>
