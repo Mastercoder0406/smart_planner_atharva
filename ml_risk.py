@@ -21,6 +21,8 @@ from datetime import datetime
 import joblib
 import pandas as pd
 
+from geometry import haversine_m, edge_obstacle_distances   # edge-geometry obstacle distance
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_PATH = os.path.join(BASE_DIR, "obstacle_risk_model.pkl")
 
@@ -68,12 +70,6 @@ def synthetic_probability(hour, dow, road_class, nearby):
     return min(max(p, 0.01), 0.95)
 
 
-def haversine_m(lat1, lng1, lat2, lng2):
-    r = 6371000.0
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp, dl = p2 - p1, math.radians(lng2 - lng1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.asin(math.sqrt(a))
 
 
 def count_nearby(lat, lng, obstacles, radius=NEARBY_RADIUS_M):
@@ -156,9 +152,9 @@ class ObstacleRiskModel:
             e = edge_getter(G, u, v)
             if not e:
                 continue
-            node = G.nodes[u]
-            p = self.probability(e.get("highway_type", "unknown"),
-                                 count_nearby(node["y"], node["x"], obstacles), now)
+            ds = edge_obstacle_distances(G, u, v, e, obstacles)          # distance to the whole edge, not one node
+            near = min(sum(1 for x in ds if x <= NEARBY_RADIUS_M), MAX_NEARBY)
+            p = self.probability(e.get("highway_type", "unknown"), near, now)
             length = e.get("length", 0) or 0
             total_len += length
             weighted += p * length

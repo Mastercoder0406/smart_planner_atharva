@@ -11,6 +11,13 @@ from datetime import datetime
 import pandas as pd
 import requests 
 import json 
+from graph_data import EXTRA_OSM_TAGS, annotate_edges, enrich_graph_with_elevation, graph_quality_summary
+from elevation import calculate_slope_percent
+from obstacle_store import ensure_obstacle_columns, active_obstacles, add_obstacle, resolve_obstacle, list_active_obstacles
+from weather import fetch_weather
+from region_config import REGION
+from route_stats import (edge_to_coords as _rs_edge_to_coords, route_to_coords as _rs_route_to_coords,
+                         build_route_segments as _rs_build_segments, get_route_bounds as _rs_bounds, compute_route_stats)
 
 
 #login management
@@ -67,7 +74,7 @@ except FileNotFoundError:
 
 # --- Edge-aware ML risk + route cost functions ---
 from ml_risk import RISK
-from routing_costs import make_cost_function, HEURISTIC_SCALE
+from routing_costs import make_cost_function, make_heuristic
 print(f"Risk model source: {RISK.source}")
 
 # --- Database Setup (Phase 3) ---
@@ -159,20 +166,24 @@ def migrate_db():
     except:
         pass
 
+    ensure_obstacle_columns(conn)
     conn.commit()
     conn.close()
 
 migrate_db()
 
-# --- Load map data and add simulated accessibility data ---
-# Hiranandani Estate, Thane
-center_point = (19.2575, 72.9810)  # latitude, longitude
+# --- Load map data and add accessibility data from OSM tags + real elevation ---
+# Region comes from region_config.py (default: South Mumbai, the IEEE CSMT -> Marine Drive case study)
+center_point = REGION["center"]  # latitude, longitude
 
-print("Loading map data around Hiranandani Estate...")
+print(f"Loading map data for {REGION['name']} (first run downloads from OpenStreetMap, then it is cached)...")
+
+# OSMnx keeps only a short default tag list: add the accessibility tags the routing uses.
+ox.settings.useful_tags_way = sorted(set(ox.settings.useful_tags_way) | set(EXTRA_OSM_TAGS))
 
 G = ox.graph_from_point(
     center_point,
-    dist=1200,
+    dist=REGION["dist"],
     dist_type="bbox",
     network_type="walk",
     simplify=True,
@@ -181,47 +192,35 @@ G = ox.graph_from_point(
 
 print("Map data loaded successfully!")
 
-print("Adding accessibility data to the graph...")
-# For development, use simulated data to avoid API rate limits
-# TODO: Replace with real elevation data in production
-for u, v, key, data in G.edges(keys=True, data=True):
-    data['slope'] = abs(random.uniform(0.0, 8.0))  # Simulated slope
-    data['surface'] = random.choice(['asphalt', 'concrete', 'gravel'])  # Simulated surface
+print("Adding accessibility data to the graph (OSM tags + elevation)...")
+_annot = annotate_edges(G)
+_elev = enrich_graph_with_elevation(
+    G,
+    cache_path=os.path.join("cache", "elevation_cache.json"),
+    offline=os.getenv("ELEVATION_OFFLINE", "0") == "1",
+    max_seconds=int(os.getenv("ELEVATION_MAX_SECONDS", "1500")),   # first run in a dense city needs minutes
+)
+print(graph_quality_summary(G, _annot, _elev))
 
-    # Handle highway type safely (OSM sometimes has lists)
-    highway = data.get('highway', 'unknown')
-    if isinstance(highway, list):
-        highway = highway[0] if highway else 'unknown'
-    data['highway_type'] = highway
-
-    # Add train line detection and penalties
-    if 'railway' in data or highway in ['rail', 'light_rail', 'subway']:
-        data['is_train_line'] = True
-        data['highway_type'] = 'train_line'
-    else:
-        data['is_train_line'] = False
-
-print("Accessibility data added (using simulated data for development).")
 
 def get_recent_obstacles():
+    """Active (not resolved) reports from the last 24 h, as (lat, lng) tuples."""
     conn = sqlite3.connect('database.db')
-    cursor = conn.cursor()
-    twenty_four_hours_ago = int(time.time()) - 86400
-    cursor.execute("SELECT lat, lng FROM obstacles WHERE reported_at > ?", (twenty_four_hours_ago,))
-    obstacles = cursor.fetchall()
-    conn.close()
-    return obstacles
+    try:
+        return active_obstacles(conn)
+    finally:
+        conn.close()
 
 # --- NEW: HELPER FUNCTION TO GET WEATHER (Phase 5) ---
 # import os
 
 # WEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY", "")
 
-def get_current_weather(api_key, city_name="Thane West"):
+def get_current_weather(api_key, city_name="Mumbai"):
     if not api_key:
         return "Unknown"
 
-    base_url = "http://api.openweathermap.org/data/2.5/weather?"
+    base_url = "https://api.openweathermap.org/data/2.5/weather?"
     complete_url = f"{base_url}q={city_name}&appid={api_key}"
 
     try:
@@ -233,7 +232,7 @@ def get_current_weather(api_key, city_name="Thane West"):
     except Exception:
         return "Unknown"
 
-    # base_url = "http://api.openweathermap.org/data/2.5/weather?"
+    # base_url = "https://api.openweathermap.org/data/2.5/weather?"
     # complete_url = f"{base_url}q={city_name}&appid={api_key}"
 
     # try:
@@ -253,28 +252,14 @@ def get_current_weather(api_key, city_name="Thane West"):
 
 # --- NEW: DEM API FUNCTION (Phase 1) ---
 def get_elevation(lat, lng):
-    """Fetches elevation data for given coordinates using Open-Elevation API."""
-    try:
-        url = f"https://api.open-elevation.com/api/v1/lookup?locations={lat},{lng}"
-        response = requests.get(url, timeout=10)
-        data = response.json()
-
-        if 'results' in data and len(data['results']) > 0:
-            elevation = data['results'][0]['elevation']
-            print(f"Elevation at ({lat}, {lng}): {elevation}m")
-            return elevation
-        else:
-            print(f"Could not get elevation for ({lat}, {lng})")
-            return 0.0
-    except Exception as e:
-        print(f"Error fetching elevation: {e}")
-        return 0.0
+    """Elevation (m) from the batched/cached pipeline in elevation.py. Returns None when unavailable - never 0.0."""
+    from elevation import get_elevations
+    out, _ = get_elevations([(lat, lng)], cache_path=os.path.join("cache", "elevation_cache.json"))
+    return out.get(f"{lat:.5f},{lng:.5f}")
 
 def calculate_slope(elev1, elev2, distance):
-    """Calculate slope percentage between two points."""
-    if distance == 0:
-        return 0.0
-    return abs((elev2 - elev1) / distance) * 100
+    """Percent grade |z2 - z1| / distance * 100. None when it cannot be computed (missing elevation, distance <= 0)."""
+    return calculate_slope_percent(elev1, elev2, distance)
 
 from shapely.geometry import LineString
 import math
@@ -317,77 +302,20 @@ def get_best_edge_data(G, u, v):
     return min(candidates, key=lambda a: a.get("length", float("inf")))
 
 
-def edge_to_coords(G, u, v):
-    data = get_best_edge_data(G, u, v)
-    if not data:
-        pu = G.nodes[u]
-        pv = G.nodes[v]
-        return [(pu["y"], pu["x"]), (pv["y"], pv["x"])]
-
-    geom = data.get("geometry")
-    if geom is not None and hasattr(geom, "coords"):
-        return [(lat, lng) for lng, lat in geom.coords]
-
-    pu = G.nodes[u]
-    pv = G.nodes[v]
-    return [(pu["y"], pu["x"]), (pv["y"], pv["x"])]
+def edge_to_coords(G, u, v, edge_getter=None):
+    return _rs_edge_to_coords(G, u, v, edge_getter or get_best_edge_data)
 
 
-def route_to_coords(G, route):
-    coords = []
-    if not route or len(route) < 2:
-        return coords
-
-    for i in range(len(route) - 1):
-        seg = edge_to_coords(G, route[i], route[i + 1])
-        if not seg:
-            continue
-
-        if coords and coords[-1] == seg[0]:
-            coords.extend(seg[1:])
-        else:
-            coords.extend(seg)
-
-    return coords
+def route_to_coords(G, route, edge_getter=None):
+    return _rs_route_to_coords(G, route, edge_getter or get_best_edge_data)
 
 
-def build_route_segments(G, route):
-    segments = []
-    for i in range(len(route) - 1):
-        u, v = route[i], route[i + 1]
-        edge_data = get_best_edge_data(G, u, v)
-        if not edge_data:
-            continue
-
-        node_u = G.nodes[u]
-        node_v = G.nodes[v]
-
-        segments.append({
-            "index": i + 1,
-            "from": {"lat": node_u["y"], "lng": node_u["x"]},
-            "to": {"lat": node_v["y"], "lng": node_v["x"]},
-            "length": float(edge_data.get("length", 0)),
-            "surface": edge_data.get("surface", "unknown"),
-            "highway_type": edge_data.get("highway_type", "unknown"),
-            "slope": float(edge_data.get("slope", 0)),
-            "is_train_line": bool(edge_data.get("is_train_line", False))
-        })
-    return segments
+def build_route_segments(G, route, edge_getter=None):
+    return _rs_build_segments(G, route, edge_getter or get_best_edge_data)
 
 
 def get_route_bounds(route_coords):
-    if not route_coords:
-        return None
-
-    lats = [p[0] for p in route_coords]
-    lngs = [p[1] for p in route_coords]
-
-    return {
-        "south": min(lats),
-        "west": min(lngs),
-        "north": max(lats),
-        "east": max(lngs)
-    }
+    return _rs_bounds(route_coords)
 
 # --- ADVANCED COST FUNCTION WITH PATH TYPE PENALTIES (Phase 4) ---
 def calculate_custom_cost(G, u, v, user_profile, obstacles=None, current_weather="Unknown"):
@@ -788,12 +716,7 @@ def report_obstacle():
             return jsonify({"error": "Invalid coordinates"}), 400
 
         conn = sqlite3.connect('database.db')
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO obstacles (lat, lng, reported_at, description) VALUES (?, ?, ?, ?)",
-            (lat, lng, int(time.time()), description)
-        )
-        conn.commit()
+        obstacle_id = add_obstacle(conn, lat, lng, description, data.get('obstacle_type', 'other'))
         conn.close()
 
         # Also add to ML training data
@@ -816,124 +739,16 @@ def report_obstacle():
         except Exception as e:
             print(f"Could not save ML training data: {e}")
 
-        return jsonify({"success": True, "message": "Obstacle reported successfully."})
+        return jsonify({"success": True, "message": "Obstacle reported successfully.", "id": obstacle_id})
 
     except Exception as e:
         return jsonify({"error": f"Failed to report obstacle: {str(e)}"}), 500
 
 
-def calculate_route_stats(G, route, obstacles, current_weather):
-    """Calculate comprehensive statistics for a route."""
-    total_length = 0
-    total_slope = 0
-    max_slope = 0
-    surface_counts = {'asphalt': 0, 'concrete': 0, 'gravel': 0}
-    highway_counts = {}  # Count different highway types
-    obstacle_count = 0
-    barrier_count = 0  # Count barriers encountered
-    estimated_time = 0  # Estimated walking time in minutes
+def calculate_route_stats(G, route, obstacles, current_weather, edge_getter=None):
+    """Route statistics from the SAME edges A* costed (see route_stats.py)."""
+    return compute_route_stats(G, route, obstacles, current_weather, edge_getter or get_best_edge_data)
 
-    for i in range(len(route) - 1):
-        u, v = route[i], route[i + 1]
-        edge_data = get_best_edge_data(G, u, v)
-        if not edge_data:
-              continue
-
-        # Length
-        length = edge_data.get('length', 0)
-        total_length += length
-
-        # Slope
-        slope = edge_data.get('slope', 0)
-        total_slope += slope * length  # Weighted by length
-        max_slope = max(max_slope, slope)
-
-        # Surface
-        surface = edge_data.get('surface', 'asphalt')
-        surface_counts[surface] = surface_counts.get(surface, 0) + length # Added .get for safety
-
-        # Highway types
-        highway_type = edge_data.get('highway_type', 'unknown')
-        highway_counts[highway_type] = highway_counts.get(highway_type, 0) + length
-
-        # Estimated walking time (rough calculation: 5 km/h base speed, adjusted for slope and surface)
-        base_speed = 5.0  # km/h
-
-        # Slope penalty: reduce speed by 0.5 km/h per 5% slope
-        slope_penalty = max(0, slope / 5) * 0.5
-
-        # Surface penalty: different surfaces affect speed
-        surface_penalties = {'asphalt': 0, 'concrete': 0.2, 'gravel': 1.0}
-        surface_penalty = surface_penalties.get(surface, 0.5)
-
-        # Weather penalty: rain/snow reduces speed
-        weather_penalty = 0
-        if current_weather in ["Rain", "Snow"]:
-            weather_penalty = 1.0 if surface == "gravel" else 0.5
-
-        effective_speed = max(1.0, base_speed - slope_penalty - surface_penalty - weather_penalty)
-        time_hours = (length / 1000) / effective_speed  # Convert length to km, divide by speed
-        estimated_time += time_hours * 60  # Convert to minutes
-
-        # Obstacles
-        node_u_data = G.nodes[u]
-        for obs_lat, obs_lng in obstacles:
-            dist_to_obstacle = ox.distance.great_circle(node_u_data['y'], node_u_data['x'], obs_lat, obs_lng)
-            if dist_to_obstacle < 50:
-                obstacle_count += 1
-                break
-
-        # Barrier detection (check for barrier tags in OSM data)
-        if edge_data.get('barrier') in ['steps', 'kerb', 'bollard', 'gate']:
-            barrier_count += 1
-
-    # Calculate averages
-    avg_slope = total_slope / total_length if total_length > 0 else 0
-
-    # Weather impact score
-    weather_penalty = 0
-    if current_weather == "Rain":
-        weather_penalty = surface_counts.get('gravel', 0) * 4.0
-    elif current_weather == "Snow":
-        weather_penalty = total_length * 0.1  # General snow penalty
-
-    # Calculate accessibility score (0-100, higher is better)
-    accessibility_score = 100
-
-    # Slope penalties
-    if max_slope > 8:
-        accessibility_score -= 40
-    elif max_slope > 5:
-        accessibility_score -= min(30, (max_slope - 5) * 6)
-    elif max_slope > 3:
-        accessibility_score -= min(15, (max_slope - 3) * 5)
-
-    # Obstacle and barrier penalties
-    accessibility_score -= min(25, obstacle_count * 8)
-    accessibility_score -= min(25, barrier_count * 10)
-
-    # Surface penalties
-    gravel_ratio = surface_counts.get('gravel', 0) / total_length if total_length > 0 else 0
-    accessibility_score -= min(20, gravel_ratio * 100)
-
-    # Highway type penalties (prefer pedestrian infrastructure)
-    pedestrian_friendly_length = sum(length for ht, length in highway_counts.items()
-                                     if ht in ['footway', 'pedestrian', 'path'])
-    pedestrian_ratio = pedestrian_friendly_length / total_length if total_length > 0 else 0
-    accessibility_score += pedestrian_ratio * 10  # Bonus for pedestrian infrastructure
-
-    return {
-        'length': round(total_length, 2),
-        'avg_slope': round(avg_slope, 2),
-        'max_slope': round(max_slope, 2),
-        'surface_breakdown': {k: round(v/total_length*100, 1) if total_length > 0 else 0 for k, v in surface_counts.items()},
-        'highway_breakdown': {k: round(v/total_length*100, 1) if total_length > 0 else 0 for k, v in highway_counts.items()},
-        'obstacle_count': obstacle_count,
-        'barrier_count': barrier_count,
-        'weather_penalty': round(weather_penalty, 2),
-        'estimated_time': round(estimated_time, 1),
-        'accessibility_score': round(max(0, min(100, accessibility_score)), 1)
-    }
 
 @app.route('/get_route', methods=['POST'])
 def get_route():
@@ -979,7 +794,10 @@ def get_route():
             return jsonify({"error": "Start and end points are required"}), 400
 
         # --- NEW: Get weather ONCE per request ---
-        current_weather = get_current_weather(WEATHER_API_KEY)
+        weather_info = fetch_weather(WEATHER_API_KEY,
+                                     (start_point['lat'] + end_point['lat']) / 2,
+                                     (start_point['lng'] + end_point['lng']) / 2)
+        current_weather = weather_info["condition"]
         # -----------------------------------------
 
         recent_obstacles = get_recent_obstacles()
@@ -995,23 +813,17 @@ def get_route():
         except Exception as e:
             return jsonify({"error": f"Could not find nearest nodes: {str(e)}"}), 400
 
-        # A* heuristic: straight-line distance. Scaled by n_min (0.8) only in 'balanced',
-        # the one mode where a penalty can be below 1.0 (footway benefit).
-        h_scale = HEURISTIC_SCALE.get(route_type, 1.0)
-
-        def heuristic(u, v):
-            try:
-                return h_scale * ox.distance.great_circle(G.nodes[u]['y'], G.nodes[u]['x'], G.nodes[v]['y'], G.nodes[v]['x'])
-            except KeyError:
-                return 0  # Fallback heuristic
-
         try:
-            # Edge-cost function for this route type (ML risk applied inside)
+            # Edge-cost function for this route type (ML risk applied inside). Parallel edges are resolved by cost.
             cost_func = make_cost_function(
-                route_type, G, get_best_edge_data,
+                route_type, G, None,
                 {"weather": current_weather, "obstacles": recent_obstacles, "profile": user_profile},
                 RISK,
             )
+            # Admissible heuristic: k x straight-line distance, k = lowest possible cost multiplier of THIS mode
+            # (1.0 for fastest/comfortable/accessible, 0.8 for balanced). Unknown route types resolve to balanced.
+            heuristic = make_heuristic(G, cost_func.min_multiplier)
+            edge_getter = cost_func.best_edge   # geometry, segments, statistics and risk use the edges A* costed
 
             # Calculate route with improved efficiency for long distances
             try:
@@ -1039,10 +851,10 @@ def get_route():
             # for node in route:
             #     point = G.nodes[node]
             #     route_coords.append([point['y'], point['x']])
-            route_coords = route_to_coords(G, route)
+            route_coords = route_to_coords(G, route, edge_getter)
 
            # Calculate route statistics
-            route_stats = calculate_route_stats(G, route, recent_obstacles, current_weather)
+            route_stats = calculate_route_stats(G, route, recent_obstacles, current_weather, edge_getter)
 
             # Store route in history
             try:
@@ -1064,11 +876,11 @@ def get_route():
             except Exception as e:
                 print(f"Could not save route history: {e}")
 
-            route_stats = calculate_route_stats(G, route, recent_obstacles, current_weather)
+            route_stats = calculate_route_stats(G, route, recent_obstacles, current_weather, edge_getter)
 
-            segments = build_route_segments(G, route)
+            segments = build_route_segments(G, route, edge_getter)
             route_bounds = get_route_bounds(route_coords)
-            risk_info = RISK.route_risk(G, route, get_best_edge_data, recent_obstacles)
+            risk_info = RISK.route_risk(G, route, edge_getter, recent_obstacles)
 
             return jsonify({
                 "risk": risk_info,
@@ -1076,6 +888,8 @@ def get_route():
                 "stats": route_stats,
                 "route_type": route_type,
                 "weather": current_weather,
+                "weather_status": weather_info["status"],
+                "mode_used": cost_func.mode,
                 "segments": segments,
                 "bounds": route_bounds
             })
@@ -1091,57 +905,38 @@ def get_route():
 # for map markers, obstacles reported in the last 24 hours
 @app.route('/api/obstacles')
 def api_obstacles():
-    """Obstacles reported in the last 24 h, for map markers."""
+    """Active (unresolved, last 24 h) obstacle reports for the map."""
     conn = sqlite3.connect('database.db')
-    rows = conn.execute("SELECT lat, lng, description FROM obstacles WHERE reported_at > ?", (int(time.time()) - 86400,)).fetchall()
-    conn.close()
-    return jsonify([{"lat": r[0], "lng": r[1], "description": r[2]} for r in rows])
+    try:
+        return jsonify(list_active_obstacles(conn))
+    finally:
+        conn.close()
+
+
+@app.route('/resolve_obstacle/<int:obstacle_id>', methods=['POST'])
+@login_required
+def resolve_obstacle_endpoint(obstacle_id):
+    conn = sqlite3.connect('database.db')
+    try:
+        ok = resolve_obstacle(conn, obstacle_id)
+    finally:
+        conn.close()
+    if not ok:
+        return jsonify({"error": "Obstacle not found or already resolved"}), 404
+    return jsonify({"success": True})
 
 #for ML risk snapshot (UI badge + demo)
+@app.route('/api/region')
+def api_region():
+    """Map region + IEEE case-study points for the frontend."""
+    return jsonify(REGION)
+
+
 @app.route('/api/risk')
 def api_risk():
     """Current ML obstacle-risk snapshot (UI badge + demo)."""
     return jsonify(RISK.summary())
 
-
-#Helper function for routes
-def build_route_segments(G, route):
-    segments = []
-    for i in range(len(route) - 1):
-        u, v = route[i], route[i + 1]
-        edge_data = get_best_edge_data(G, u, v)
-        if not edge_data:
-              continue
-        node_u = G.nodes[u]
-        node_v = G.nodes[v]
-
-        segment = {
-            "index": i + 1,
-            "from": {"lat": node_u["y"], "lng": node_u["x"]},
-            "to": {"lat": node_v["y"], "lng": node_v["x"]},
-            "length": float(edge_data.get("length", 0)),
-            "surface": edge_data.get("surface", "unknown"),
-            "highway_type": edge_data.get("highway_type", "unknown"),
-            "slope": float(edge_data.get("slope", 0)),
-            "is_train_line": bool(edge_data.get("is_train_line", False))
-        }
-        segments.append(segment)
-    return segments
-
-
-def get_route_bounds(route_coords):
-    if not route_coords:
-        return None
-
-    lats = [p[0] for p in route_coords]
-    lngs = [p[1] for p in route_coords]
-
-    return {
-        "south": min(lats),
-        "west": min(lngs),
-        "north": max(lats),
-        "east": max(lngs)
-    }
 
 # --- NEW: DASHBOARD ROUTES ---
 

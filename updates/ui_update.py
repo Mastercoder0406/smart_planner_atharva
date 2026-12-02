@@ -70,7 +70,7 @@ function newTrip() {
     clearRoutesOnly();
     document.getElementById('clear-start')?.click();
     document.getElementById('clear-end')?.click();
-    map.setView([19.0330, 73.0297], 13);
+    map.setView(REGION.center, REGION.zoom);
     info.update('New trip. Click the map or search to set start (A).');
 }
 

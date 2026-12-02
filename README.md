@@ -71,7 +71,7 @@ APIs	Weather API, Elevation API
 📊 Dynamic cost-based path selection
 🌍 Map-based interactive UI
 📊 Results
-Successfully tested in Mumbai/Navi Mumbai region
+Tested in South Mumbai (CSMT to Marine Drive, the IEEE case-study area)
 Generates safer and more practical routes than traditional systems
 Avoids:
 Steep slopes

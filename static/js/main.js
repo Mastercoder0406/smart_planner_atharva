@@ -3,7 +3,14 @@
    ════════════════════════════════════════════════════════════ */
 
 // ── Map init ──────────────────────────────────────────────────
-const map = L.map('map', { zoomControl: false }).setView([19.2575, 72.9810], 13);
+// Region (kept in sync with region_config.py through /api/region)
+const REGION = {
+    name: 'South Mumbai (CSMT - Marine Drive)', center: [18.9420, 72.8290], zoom: 14,
+    case_study: { title: 'IEEE case study: CSMT to Marine Drive',
+        start: { name: 'CSMT (Chhatrapati Shivaji Maharaj Terminus)', lat: 18.9400, lng: 72.8355 },
+        end: { name: 'Marine Drive (near Marine Lines)', lat: 18.9440, lng: 72.8228 } }
+};
+const map = L.map('map', { zoomControl: false }).setView(REGION.center, REGION.zoom);
 let markerLayer = L.layerGroup().addTo(map);
 let routeLayer = L.layerGroup().addTo(map);
 
@@ -22,6 +29,42 @@ let currentEnd = null;
 let startMarker = null;
 let endMarker = null;
 let routeLayers = { fastest: null, comfortable: null, accessible: null };
+
+// ── Snap route ends to the markers the user placed ───────────────
+// The routed path starts/ends at the nearest graph NODE, which can lie beyond the marker.
+// Trim that overshoot and draw a dashed link from the marker to the road.
+const connectorLayer = L.layerGroup().addTo(map);
+
+function _nearestOnPolyline(pts, p, from, to) {
+    const kx = Math.cos(p.lat * Math.PI / 180) * 111320, ky = 110540;      // metres per degree (local planar approximation)
+    let best = null;
+    for (let i = from; i < Math.min(to, pts.length - 1); i++) {
+        const ax = (pts[i][1] - p.lng) * kx, ay = (pts[i][0] - p.lat) * ky;
+        const bx = (pts[i + 1][1] - p.lng) * kx, by = (pts[i + 1][0] - p.lat) * ky;
+        const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+        const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2));
+        const d = Math.hypot(ax + t * dx, ay + t * dy);
+        if (!best || d < best.dist) {
+            best = { i, dist: d, point: [pts[i][0] + t * (pts[i + 1][0] - pts[i][0]), pts[i][1] + t * (pts[i + 1][1] - pts[i][1])] };
+        }
+    }
+    return best;
+}
+
+function trimRouteToMarkers(route, startLL, endLL) {
+    let pts = route.map(q => [q[0], q[1]]);
+    if (pts.length < 2 || !startLL || !endLL) return { coords: pts, links: [] };
+    const half = Math.max(1, Math.ceil((pts.length - 1) / 2));
+    const s = _nearestOnPolyline(pts, startLL, 0, half);                    // start lies in the first half of the route
+    pts = [s.point, ...pts.slice(s.i + 1)];
+    if (pts.length < 2) pts = [s.point, s.point];
+    const e = _nearestOnPolyline(pts, endLL, Math.floor((pts.length - 1) / 2), pts.length - 1);   // end in the second half
+    pts = [...pts.slice(0, e.i + 1), e.point];
+    const links = [];
+    if (s.dist > 2) links.push([[startLL.lat, startLL.lng], s.point]);
+    if (e.dist > 2) links.push([[endLL.lat, endLL.lng], e.point]);
+    return { coords: pts, links };
+}
 let routeDataByType = {};
 let visibleRoutes = new Set(['fastest', 'comfortable', 'accessible']);
 let activeRouteType = 'fastest';
@@ -43,17 +86,27 @@ const OBSTACLE_ICON = L.divIcon({
 });
 
 const obstacleLayer = L.layerGroup().addTo(map);
-function addObstacleMarker(lat, lng, description) {
+function addObstacleMarker(lat, lng, description, id, type) {
     const text = description ? ': ' + String(description).replace(/[<>&]/g, '') : '';
+    const kind = type && type !== 'other' ? ' (' + String(type).replace(/[<>&_]/g, ' ') + ')' : '';
+    const btn = id ? `<br><button onclick="resolveObstacle(${Number(id)})" style="margin-top:6px;padding:3px 8px;cursor:pointer">✓ Mark resolved</button>` : '';
     L.marker([lat, lng], { icon: OBSTACLE_ICON, zIndexOffset: -100 }).addTo(obstacleLayer)
-        .bindPopup('⚠ Reported obstacle' + text);
+        .bindPopup('⚠ Reported obstacle' + kind + text + btn);
+}
+async function resolveObstacle(id) {
+    try {
+        const res = await fetch('/resolve_obstacle/' + id, { method: 'POST' });
+        if (res.status === 401 || res.redirected) { alert('Please log in to mark an obstacle as resolved.'); return; }
+        const data = await res.json();
+        if (data.success) { map.closePopup(); await loadObstacles(); } else { alert(data.error || 'Could not resolve.'); }
+    } catch (e) { alert('Could not resolve obstacle.'); }
 }
 async function loadObstacles() {
     try {
         const res = await fetch('/api/obstacles');
         if (!res.ok) return;
         obstacleLayer.clearLayers();
-        (await res.json()).forEach(o => addObstacleMarker(o.lat, o.lng, o.description));
+        (await res.json()).forEach(o => addObstacleMarker(o.lat, o.lng, o.description, o.id, o.obstacle_type));
     } catch (e) { console.warn('Could not load obstacles', e); }
 }
 
@@ -341,7 +394,7 @@ map.on('contextmenu', async function (e) {
         const result = await response.json();
         if (result.success) {
             alert('Obstacle reported successfully.');
-            addObstacleMarker(e.latlng.lat, e.latlng.lng, description);
+            loadObstacles();
         } else {
             alert(result.error || 'Failed to report obstacle.');
         }
@@ -360,6 +413,7 @@ function clearSelectionOnly() {
 }
 
 function clearAllRoutes() {
+    connectorLayer.clearLayers();
     Object.values(routeLayers).forEach(layer => {
         if (layer && map.hasLayer(layer)) map.removeLayer(layer);
     });
@@ -382,7 +436,7 @@ function newTrip() {
     clearRoutesOnly();
     document.getElementById('clear-start')?.click();
     document.getElementById('clear-end')?.click();
-    map.setView([19.2575, 72.9810], 13);
+    map.setView(REGION.center, REGION.zoom);
     info.update('New trip. Click the map or search to set start (A).');
 }
 
@@ -429,9 +483,11 @@ async function calculateAllRoutes() {
             const data = await response.json();
             if (!response.ok || !data.route || data.route.length < 2) continue;
 
-            const polyline = L.polyline(data.route, {
+            const fit = trimRouteToMarkers(data.route, startMarker && startMarker.getLatLng(), endMarker && endMarker.getLatLng());
+            const polyline = L.polyline(fit.coords, {
                 color: routeColors[routeType], weight: 5, opacity: 0.9
             }).addTo(map);
+            fit.links.forEach(l => L.polyline(l, { color: '#94a3b8', weight: 3, dashArray: '4 6', opacity: 0.9, interactive: false }).addTo(connectorLayer));
 
             polyline.on('click', () => {
                 activeRouteType = routeType;
@@ -521,7 +577,7 @@ function showRouteDetails(routeType) {
       ${segments.slice(0, 10).map(seg => `
         <div class="segment-row">
           <b>#${seg.index} · ${seg.highway_type}</b><br>
-          ${seg.length.toFixed(1)} m · ${seg.slope.toFixed(1)}% slope · ${seg.surface}
+          ${seg.length.toFixed(1)} m · ${seg.slope_known === false ? 'slope n/a' : seg.slope.toFixed(1) + '% slope'} · ${seg.surface}
         </div>`).join('')}
     </div>`;
 }
@@ -594,3 +650,26 @@ async function saveCurrentProfile() {
 }
 
 async function handleRouteCalculation() { /* auto-recalculate hook */ }
+
+// ── IEEE case study button + region sync ──────────────────────
+function loadIeeeCaseStudy() {
+    const cs = REGION.case_study;
+    if (!cs) return;
+    clearRoutesOnly();
+    setStartPoint({ lat: cs.start.lat, lng: cs.start.lng }, 'Start: ' + cs.start.name);
+    setEndPoint({ lat: cs.end.lat, lng: cs.end.lng }, 'End: ' + cs.end.name);
+    const s = document.getElementById('start-search'), e = document.getElementById('end-search');
+    if (s) { s.value = cs.start.name; s.closest('.search-card')?.classList.add('has-value'); }
+    if (e) { e.value = cs.end.name; e.closest('.search-card')?.classList.add('has-value'); }
+    map.fitBounds([[cs.start.lat, cs.start.lng], [cs.end.lat, cs.end.lng]], { padding: [80, 80], maxZoom: 16 });
+    info.update(cs.title + ': calculating routes...');
+    calculateAllRoutes();
+}
+document.getElementById('case-study-btn')?.addEventListener('click', loadIeeeCaseStudy);
+fetch('/api/region').then(r => (r.ok ? r.json() : null)).then(r => {
+    if (!r) return;
+    Object.assign(REGION, r);
+    map.setView(REGION.center, REGION.zoom);
+    const b = document.getElementById('case-study-btn');
+    if (b) b.style.display = REGION.case_study ? '' : 'none';
+}).catch(() => {});

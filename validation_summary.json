@@ -1,0 +1,67 @@
+{
+  "graph": "live app graph (Hiranandani Estate, Thane)",
+  "routes": 30,
+  "seed": 42,
+  "slope_surface": "simulated (seeded)",
+  "check_astar_equals_dijkstra": "86/90",
+  "check_heuristic_admissible": {
+    "fastest": "0 violations / 6246 nodes checked",
+    "comfortable": "0 violations / 6246 nodes checked",
+    "accessible": "0 violations / 3937 nodes checked"
+  },
+  "check_accessible_avoids_injected_obstacle": "27/30 (blocked-by-design infeasible: 0)",
+  "check_fastest_ignores_obstacle": "30/30",
+  "check_no_train_edges": true,
+  "ml_effect_rush_vs_night": {
+    "comfortable": {
+      "routes_that_change_%": 26.7,
+      "avg_risk_reduction_at_rush_%": 1.811
+    },
+    "accessible": {
+      "routes_that_change_%": 30.0,
+      "avg_risk_reduction_at_rush_%": 3.789
+    }
+  },
+  "rain_effect_on_route": {
+    "comfortable": {
+      "gravel_pct_clear": 38.267,
+      "gravel_pct_rain": 38.267,
+      "routes_that_change_%": 0.0
+    },
+    "accessible": {
+      "gravel_pct_clear": 34.627,
+      "gravel_pct_rain": 34.11,
+      "routes_that_change_%": 10.0
+    }
+  },
+  "mode_means": {
+    "fastest": {
+      "length_m": 945.107,
+      "max_slope": 7.472,
+      "steep_pct": 31.733,
+      "gravel_pct": 41.917,
+      "busy_road_pct": 36.423,
+      "risk": 0.196,
+      "ms": 1.96
+    },
+    "comfortable": {
+      "length_m": 986.12,
+      "max_slope": 7.368,
+      "steep_pct": 18.033,
+      "gravel_pct": 38.267,
+      "busy_road_pct": 36.693,
+      "risk": 0.2,
+      "ms": 12.67
+    },
+    "accessible": {
+      "length_m": 1052.137,
+      "max_slope": 7.256,
+      "steep_pct": 13.127,
+      "gravel_pct": 34.627,
+      "busy_road_pct": 31.37,
+      "risk": 0.19,
+      "ms": 25.093
+    }
+  },
+  "accessible_vs_fastest_length_ratio": 1.118
+}
